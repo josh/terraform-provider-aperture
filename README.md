@@ -30,4 +30,6 @@ resource "aperture_config" "main" {
 
 `secrets` is deep-merged into `config` before the write, so credentials stay out of the plain `config` attribute. On read, the gateway returns credentials as `keyid:` previews. Any value whose preview matches the secret in state is dropped from the read config, so secrets don't show up as drift.
 
+Every `secrets` path except the final key must already exist as an object in `config`, and every value must be a string. Plans are checked against the gateway's `/config:validate` endpoint with secrets filled in, so the gateway rejects an invalid config at plan time instead of during apply.
+
 Destroying `aperture_config` only removes it from state. The gateway keeps its current config.

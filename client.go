@@ -17,9 +17,14 @@ type configBody struct {
 	Config string `json:"config"`
 }
 
+type validationResult struct {
+	Valid  bool     `json:"valid"`
+	Errors []string `json:"errors"`
+}
+
 func (c *client) getConfig(ctx context.Context) (string, string, error) {
 	var out configBody
-	header, err := c.do(ctx, http.MethodGet, nil, nil, &out)
+	header, err := c.do(ctx, http.MethodGet, "/config", nil, nil, &out)
 	if err != nil {
 		return "", "", err
 	}
@@ -27,11 +32,25 @@ func (c *client) getConfig(ctx context.Context) (string, string, error) {
 }
 
 func (c *client) putConfig(ctx context.Context, config, etag string) error {
-	_, err := c.do(ctx, http.MethodPut, http.Header{"If-Match": {etag}}, &configBody{Config: config}, nil)
+	_, err := c.do(ctx, http.MethodPut, "/config", http.Header{"If-Match": {etag}}, &configBody{Config: config}, nil)
 	return err
 }
 
-func (c *client) do(ctx context.Context, method string, header http.Header, in, out any) (http.Header, error) {
+func (c *client) validateConfig(ctx context.Context, config string) ([]string, error) {
+	var out validationResult
+	if _, err := c.do(ctx, http.MethodPost, "/config:validate", nil, &configBody{Config: config}, &out); err != nil {
+		return nil, err
+	}
+	if out.Valid {
+		return nil, nil
+	}
+	if len(out.Errors) == 0 {
+		return []string{"gateway reported the config as invalid without details"}, nil
+	}
+	return out.Errors, nil
+}
+
+func (c *client) do(ctx context.Context, method, path string, header http.Header, in, out any) (http.Header, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -40,7 +59,7 @@ func (c *client) do(ctx context.Context, method string, header http.Header, in, 
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+"/config", body)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +77,7 @@ func (c *client) do(ctx context.Context, method string, header http.Header, in, 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("%s /config: %s: %s", method, resp.Status, b)
+		return nil, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, b)
 	}
 	if out == nil {
 		return resp.Header, nil

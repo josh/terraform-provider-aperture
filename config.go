@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
@@ -95,6 +98,33 @@ func (r *configResource) Delete(_ context.Context, _ resource.DeleteRequest, res
 	resp.Diagnostics.AddWarning("Aperture config left in place", "Removed from state only; the gateway keeps its current config.")
 }
 
+func (r *configResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || r.client == nil {
+		return
+	}
+	var model configModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &model)...)
+	if resp.Diagnostics.HasError() || model.Config.IsUnknown() || model.Secrets.IsUnknown() {
+		return
+	}
+	config := model.Config.ValueString()
+	var err error
+	if !model.Secrets.IsNull() {
+		config, err = fillSecrets(config, model.Secrets.ValueString())
+	}
+	var errs []string
+	if err == nil {
+		errs, err = r.client.validateConfig(ctx, config)
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Validating Aperture config", err.Error())
+		return
+	}
+	for _, e := range errs {
+		resp.Diagnostics.AddAttributeError(path.Root("config"), "Invalid Aperture config", e)
+	}
+}
+
 func (r *configResource) apply(ctx context.Context, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) {
 	var model configModel
 	diags.Append(plan.Get(ctx, &model)...)
@@ -128,7 +158,9 @@ func fillSecrets(config, secrets string) (string, error) {
 	if err := json.Unmarshal([]byte(secrets), &overlay); err != nil {
 		return "", err
 	}
-	merge(doc, overlay)
+	if err := merge(doc, overlay, ""); err != nil {
+		return "", err
+	}
 	b, err := json.Marshal(doc)
 	return string(b), err
 }
@@ -146,21 +178,25 @@ func maskSecrets(live, secrets string) (string, error) {
 	return string(b), err
 }
 
-func merge(dst, src map[string]any) {
-	for k, v := range src {
-		sub, isMap := v.(map[string]any)
-		next, hasMap := dst[k].(map[string]any)
-		switch {
-		case isMap && hasMap:
-			merge(next, sub)
-		case isMap:
-			next = map[string]any{}
-			merge(next, sub)
-			dst[k] = next
-		default:
+func merge(dst, src map[string]any, prefix string) error {
+	for _, k := range slices.Sorted(maps.Keys(src)) {
+		at := prefix + k
+		switch v := src[k].(type) {
+		case map[string]any:
+			next, ok := dst[k].(map[string]any)
+			if !ok {
+				return fmt.Errorf("secrets path %s has no matching object in config", at)
+			}
+			if err := merge(next, v, at+"."); err != nil {
+				return err
+			}
+		case string:
 			dst[k] = v
+		default:
+			return fmt.Errorf("secrets value at %s must be a string or an object", at)
 		}
 	}
+	return nil
 }
 
 func mask(live, secrets map[string]any) {
