@@ -3,18 +3,19 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework-jsontypes/jsontypes"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
 )
 
 type configResource struct {
@@ -22,8 +23,7 @@ type configResource struct {
 }
 
 type configModel struct {
-	Config  jsontypes.Normalized `tfsdk:"config"`
-	Secrets jsontypes.Normalized `tfsdk:"secrets"`
+	Config types.Dynamic `tfsdk:"config"`
 }
 
 func newConfigResource() resource.Resource {
@@ -36,27 +36,49 @@ func (r *configResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Version: 1,
+		Version: 2,
 		Attributes: map[string]schema.Attribute{
-			"config":  schema.StringAttribute{Required: true, CustomType: jsontypes.NormalizedType{}},
-			"secrets": schema.StringAttribute{Optional: true, Sensitive: true, CustomType: jsontypes.NormalizedType{}},
+			"config": schema.DynamicAttribute{Required: true},
 		},
 	}
 }
 
 func (r *configResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
 	return map[int64]resource.StateUpgrader{
-		0: {
+		1: {
 			PriorSchema: &schema.Schema{
 				Attributes: map[string]schema.Attribute{
-					"config":  schema.StringAttribute{Required: true, CustomType: jsontypes.NormalizedType{}},
-					"secrets": schema.MapAttribute{Optional: true, Sensitive: true, ElementType: types.StringType},
+					"config":  schema.StringAttribute{Required: true},
+					"secrets": schema.StringAttribute{Optional: true, Sensitive: true},
 				},
 			},
 			StateUpgrader: func(ctx context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse) {
-				var config jsontypes.Normalized
-				resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("config"), &config)...)
-				resp.Diagnostics.Append(resp.State.Set(ctx, &configModel{Config: config, Secrets: jsontypes.NewNormalizedNull()})...)
+				var prior struct {
+					Config  string  `tfsdk:"config"`
+					Secrets *string `tfsdk:"secrets"`
+				}
+				resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+				if resp.Diagnostics.HasError() {
+					return
+				}
+				config := prior.Config
+				var err error
+				if prior.Secrets != nil {
+					config, err = fillSecrets(config, *prior.Secrets)
+				}
+				var doc any
+				if err == nil {
+					doc, err = decodeJSON(config)
+				}
+				var v attr.Value
+				if err == nil {
+					v, err = fromJSONLike(doc, nil)
+				}
+				if err != nil {
+					resp.Diagnostics.AddError("Upgrading Aperture config state", err.Error())
+					return
+				}
+				resp.Diagnostics.Append(resp.State.Set(ctx, &configModel{Config: basetypes.NewDynamicValue(v)})...)
 			},
 		},
 	}
@@ -83,14 +105,22 @@ func (r *configResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	live, _, err := r.client.getConfig(ctx)
-	if err == nil && !state.Secrets.IsNull() {
-		live, err = maskSecrets(live, state.Secrets.ValueString())
+	var doc, prior any
+	if err == nil {
+		doc, err = decodeJSON(live)
+	}
+	if err == nil {
+		prior, err = toJSON(state.Config)
+	}
+	var value attr.Value
+	if err == nil {
+		value, err = fromJSONLike(restoreSecrets(doc, prior), state.Config)
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Reading Aperture config", err.Error())
 		return
 	}
-	state.Config = jsontypes.NewNormalizedValue(live)
+	state.Config = basetypes.NewDynamicValue(value)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -104,13 +134,12 @@ func (r *configResource) ModifyPlan(ctx context.Context, req resource.ModifyPlan
 	}
 	var model configModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &model)...)
-	if resp.Diagnostics.HasError() || model.Config.IsUnknown() || model.Secrets.IsUnknown() {
+	if resp.Diagnostics.HasError() {
 		return
 	}
-	config := model.Config.ValueString()
-	var err error
-	if !model.Secrets.IsNull() {
-		config, err = fillSecrets(config, model.Secrets.ValueString())
+	config, err := configJSON(model.Config)
+	if errors.Is(err, errUnknown) {
+		return
 	}
 	var errs []string
 	if err == nil {
@@ -131,11 +160,7 @@ func (r *configResource) apply(ctx context.Context, plan tfsdk.Plan, state *tfsd
 	if diags.HasError() {
 		return
 	}
-	config := model.Config.ValueString()
-	var err error
-	if !model.Secrets.IsNull() {
-		config, err = fillSecrets(config, model.Secrets.ValueString())
-	}
+	config, err := configJSON(model.Config)
 	var etag string
 	if err == nil {
 		_, etag, err = r.client.getConfig(ctx)
@@ -150,6 +175,18 @@ func (r *configResource) apply(ctx context.Context, plan tfsdk.Plan, state *tfsd
 	diags.Append(state.Set(ctx, &model)...)
 }
 
+func configJSON(config types.Dynamic) (string, error) {
+	v, err := toJSON(config)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return "", fmt.Errorf("config must be an object, got %T", v)
+	}
+	b, err := json.Marshal(v)
+	return string(b), err
+}
+
 func fillSecrets(config, secrets string) (string, error) {
 	var doc, overlay map[string]any
 	if err := json.Unmarshal([]byte(config), &doc); err != nil {
@@ -161,19 +198,6 @@ func fillSecrets(config, secrets string) (string, error) {
 	if err := merge(doc, overlay, ""); err != nil {
 		return "", err
 	}
-	b, err := json.Marshal(doc)
-	return string(b), err
-}
-
-func maskSecrets(live, secrets string) (string, error) {
-	var doc, overlay map[string]any
-	if err := json.Unmarshal([]byte(live), &doc); err != nil {
-		return "", err
-	}
-	if err := json.Unmarshal([]byte(secrets), &overlay); err != nil {
-		return "", err
-	}
-	mask(doc, overlay)
 	b, err := json.Marshal(doc)
 	return string(b), err
 }
@@ -197,28 +221,4 @@ func merge(dst, src map[string]any, prefix string) error {
 		}
 	}
 	return nil
-}
-
-func mask(live, secrets map[string]any) {
-	for k, v := range secrets {
-		if sub, ok := v.(map[string]any); ok {
-			if next, ok := live[k].(map[string]any); ok {
-				mask(next, sub)
-			}
-			continue
-		}
-		stored, _ := live[k].(string)
-		secret, _ := v.(string)
-		if previewMatches(stored, secret) {
-			delete(live, k)
-		}
-	}
-}
-
-func previewMatches(keyid, secret string) bool {
-	if !strings.HasPrefix(keyid, "keyid:") {
-		return keyid == secret
-	}
-	head, tail, ok := strings.Cut(keyid[strings.LastIndex(keyid, ":")+1:], "..")
-	return ok && strings.HasPrefix(secret, head) && strings.HasSuffix(secret, tail)
 }
