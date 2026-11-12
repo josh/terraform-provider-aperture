@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -39,47 +37,6 @@ func (r *configResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		Version: 2,
 		Attributes: map[string]schema.Attribute{
 			"config": schema.DynamicAttribute{Required: true},
-		},
-	}
-}
-
-func (r *configResource) UpgradeState(_ context.Context) map[int64]resource.StateUpgrader {
-	return map[int64]resource.StateUpgrader{
-		1: {
-			PriorSchema: &schema.Schema{
-				Attributes: map[string]schema.Attribute{
-					"config":  schema.StringAttribute{Required: true},
-					"secrets": schema.StringAttribute{Optional: true, Sensitive: true},
-				},
-			},
-			StateUpgrader: func(ctx context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse) {
-				var prior struct {
-					Config  string  `tfsdk:"config"`
-					Secrets *string `tfsdk:"secrets"`
-				}
-				resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
-				if resp.Diagnostics.HasError() {
-					return
-				}
-				config := prior.Config
-				var err error
-				if prior.Secrets != nil {
-					config, err = fillSecrets(config, *prior.Secrets)
-				}
-				var doc any
-				if err == nil {
-					doc, err = decodeJSON(config)
-				}
-				var v attr.Value
-				if err == nil {
-					v, err = fromJSONLike(doc, nil)
-				}
-				if err != nil {
-					resp.Diagnostics.AddError("Upgrading Aperture config state", err.Error())
-					return
-				}
-				resp.Diagnostics.Append(resp.State.Set(ctx, &configModel{Config: basetypes.NewDynamicValue(v)})...)
-			},
 		},
 	}
 }
@@ -185,40 +142,4 @@ func configJSON(config types.Dynamic) (string, error) {
 	}
 	b, err := json.Marshal(v)
 	return string(b), err
-}
-
-func fillSecrets(config, secrets string) (string, error) {
-	var doc, overlay map[string]any
-	if err := json.Unmarshal([]byte(config), &doc); err != nil {
-		return "", err
-	}
-	if err := json.Unmarshal([]byte(secrets), &overlay); err != nil {
-		return "", err
-	}
-	if err := merge(doc, overlay, ""); err != nil {
-		return "", err
-	}
-	b, err := json.Marshal(doc)
-	return string(b), err
-}
-
-func merge(dst, src map[string]any, prefix string) error {
-	for _, k := range slices.Sorted(maps.Keys(src)) {
-		at := prefix + k
-		switch v := src[k].(type) {
-		case map[string]any:
-			next, ok := dst[k].(map[string]any)
-			if !ok {
-				return fmt.Errorf("secrets path %s has no matching object in config", at)
-			}
-			if err := merge(next, v, at+"."); err != nil {
-				return err
-			}
-		case string:
-			dst[k] = v
-		default:
-			return fmt.Errorf("secrets value at %s must be a string or an object", at)
-		}
-	}
-	return nil
 }
